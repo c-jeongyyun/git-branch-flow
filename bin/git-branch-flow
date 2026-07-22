@@ -1,0 +1,872 @@
+#!/bin/bash
+set -e
+
+# git-branch-flow — 로컬 브랜치 인터랙티브 Push / Sync / Cleanup
+# - 전체 로컬 브랜치 상태를 원격과 비교해 표시
+# - push할 게 있는 브랜치: fzf로 Push / Force push / Skip 선택
+# - 이미 머지된(또는 원격 삭제된) 브랜치: fzf로 Delete / Skip 선택
+# - upstream 미설정이어도 동명 원격 브랜치가 있으면 그것과 비교해 상태를 판정
+# - 뒤처진(behind) 브랜치: fast-forward, 재작성으로 갈라진 브랜치: reset 선택 가능
+# - rebase/squash 머지는 patch-id 로 판별 (SHA 가 달라도 "머지됨"으로 인식)
+# - Force push는 항상 --force-with-lease --force-if-includes
+# - 삭제는 로컬만 (원격은 건드리지 않음). 현재/보호 브랜치는 삭제 대상에서 제외
+# 요구 환경: bash 3.2+, fzf, git
+
+VERSION="0.1.0"
+
+REMOTE="${GBF_REMOTE:-origin}"
+# 머지 여부 판단 기준. 앞에 있는 것부터 확인한다
+MAINLINES="${GBF_MAINLINES:-$REMOTE/develop $REMOTE/main $REMOTE/master}"
+PROTECTED="${GBF_PROTECTED:-develop main master}" # 삭제 금지 브랜치
+
+# 트렁크(분기 양상·미push 브랜치 비교 기준). 지정 없으면 존재하는 mainline 중 첫 번째
+PREVIEW_BASE="$GBF_BASE"
+if [ -z "$PREVIEW_BASE" ]; then
+  for _ref in $MAINLINES; do
+    if git rev-parse --verify --quiet "refs/remotes/$_ref" >/dev/null 2>&1; then
+      PREVIEW_BASE="$_ref"
+      break
+    fi
+  done
+  : "${PREVIEW_BASE:=$REMOTE/main}"
+fi
+
+# 색상
+C_RESET='\033[0m'
+C_DIM='\033[2m'
+C_RED='\033[31m'
+C_GREEN='\033[32m'
+C_YELLOW='\033[33m'
+C_BLUE='\033[34m'
+C_MAGENTA='\033[35m'
+C_CYAN='\033[36m'
+C_BOLD='\033[1m'
+# 배지 — 전경/배경을 함께 지정해 라이트/다크 터미널 양쪽에서 읽히게 한다
+C_BADGE_EQ='\033[48;5;240m\033[97m'  # 회색 배경: 반대편에 내용이 이미 있음
+C_BADGE_NEW='\033[48;5;28m\033[97m'  # 초록 배경: 이쪽에만 있는 고유 커밋
+
+# 액션 라벨 (choice 문자열 매칭에 재사용)
+FORCE_LABEL="Force push (--force-with-lease --force-if-includes)"
+DEL_SAFE_LABEL="Delete (safe -d, 머지 확인됨)"
+DEL_REBASE_LABEL="Delete (-D, rebase/squash 머지 확인됨)"
+DEL_FORCE_LABEL="Delete (force -D)"
+RECREATE_LABEL="Push (원격 재생성)"
+FF_LABEL="Fast-forward (원격에 맞춤, 로컬 커밋 없음)"
+RESET_LABEL="Reset to remote (⚠️ 로컬 커밋 폐기)"
+SETUP_LABEL="Set upstream (추적 연결만)"
+BACK_LABEL="← 뒤로 (브랜치 목록에서 직접 선택)"
+DONE_LABEL="✔ 선택 완료 — 요약으로"
+
+# ── upstream:track 문자열에서 ahead/behind 파싱 ────────────────────────────────
+# 입력: "[ahead 3, behind 2]" | "[ahead 3]" | "[behind 2]" | "[gone]" | ""
+# 출력: 전역 변수 AHEAD, BEHIND, GONE 설정
+parse_track() {
+  local track="$1"
+  AHEAD=0
+  BEHIND=0
+  GONE=0
+  if [[ "$track" == *gone* ]]; then
+    GONE=1
+    return
+  fi
+  if [[ "$track" =~ ahead\ ([0-9]+) ]]; then
+    AHEAD="${BASH_REMATCH[1]}"
+  fi
+  if [[ "$track" =~ behind\ ([0-9]+) ]]; then
+    BEHIND="${BASH_REMATCH[1]}"
+  fi
+}
+
+# ── 브랜치 상태 분류 ──────────────────────────────────────────────────────────
+# 입력: branch, upstream, track
+# 출력: STATE   (NEW|GONE|DIVERGED|AHEAD|BEHIND|SYNCED)
+#       EFF_UPSTREAM (비교 기준 원격 ref. 없으면 빈 문자열)
+#       TRACKED (1=upstream 설정됨, 0=미설정)
+#
+# upstream이 설정돼 있지 않아도 동명 원격 브랜치가 있으면 그것과 직접 비교한다.
+# (설정만 빠진 브랜치를 "한 번도 push 안 됨"으로 오진하지 않기 위함)
+classify() {
+  local branch="$1" upstream="$2" track="$3"
+  parse_track "$track"
+  EFF_UPSTREAM="$upstream"
+  TRACKED=1
+
+  if [ -z "$upstream" ]; then
+    TRACKED=0
+    if git rev-parse --verify --quiet "refs/remotes/$REMOTE/$branch" >/dev/null; then
+      EFF_UPSTREAM="$REMOTE/$branch"
+      AHEAD=$(git rev-list --count "$EFF_UPSTREAM..$branch")
+      BEHIND=$(git rev-list --count "$branch..$EFF_UPSTREAM")
+    else
+      STATE="NEW"
+      return
+    fi
+  elif [ "$GONE" -eq 1 ]; then
+    STATE="GONE"
+    return
+  fi
+
+  if [ "$AHEAD" -gt 0 ] && [ "$BEHIND" -gt 0 ]; then
+    STATE="DIVERGED"
+  elif [ "$AHEAD" -gt 0 ]; then
+    STATE="AHEAD"
+  elif [ "$BEHIND" -gt 0 ]; then
+    STATE="BEHIND"
+  else
+    STATE="SYNCED"
+  fi
+}
+
+# ── 상태 라벨 (색상 포함) ─────────────────────────────────────────────────────
+state_label() {
+  case "$1" in
+    NEW)      printf "${C_CYAN}🆕 upstream 없음 (한 번도 push 안 됨)${C_RESET}" ;;
+    GONE)     printf "${C_RED}⚠️  원격 삭제됨 (ahead %s)${C_RESET}" "$AHEAD" ;;
+    DIVERGED) printf "${C_YELLOW}🔀 ahead %s, behind %s${C_RESET}" "$AHEAD" "$BEHIND" ;;
+    AHEAD)    printf "${C_BLUE}⬆️  ahead %s${C_RESET}" "$AHEAD" ;;
+    BEHIND)   printf "${C_DIM}⬇️  behind %s${C_RESET}" "$BEHIND" ;;
+    SYNCED)   printf "${C_GREEN}✅ 동기화됨${C_RESET}" ;;
+  esac
+  if [ "$TRACKED" -eq 0 ] && [ "$1" != "NEW" ]; then
+    printf " ${C_MAGENTA}(upstream 미설정)${C_RESET}"
+  fi
+}
+
+# ── 커밋 목록 (내용 기준으로 중복 여부를 표시) ────────────────────────────────
+# $1 = 반대편 ref, $2 = 나열할 ref
+# rebase/squash 로 옮겨간 커밋은 SHA 가 달라 ahead/behind 에는 잡히지만
+# 내용(patch-id)은 반대편에 이미 있다. git cherry 로 그걸 구분해 배지로 표시.
+list_commits() {
+  local other="$1" head="$2" equiv
+  equiv=$(git cherry "$other" "$head" 2>/dev/null | sed -n 's/^- //p')
+
+  git log --format='%H %h %s' "$other..$head" | head -30 | while read -r full short subject; do
+    if printf '%s\n' "$equiv" | grep -qx "$full"; then
+      printf "  ${C_BADGE_EQ} ≡ 동일 ${C_RESET} ${C_DIM}%s  %s${C_RESET}\n" "$short" "$subject"
+    else
+      printf "  ${C_BADGE_NEW} + 고유 ${C_RESET} %s  %s\n" "$short" "$subject"
+    fi
+  done
+}
+
+# ── 분기 지점이 서로 다를 때의 상세 다이어그램 ────────────────────────────────
+# 트렁크(origin/develop)를 세로줄로 두고, 로컬/원격이 트렁크의 어느 지점에서
+# 갈라져 나왔는지를 나중에 갈라진 쪽이 위로 오도록 그린다.
+#
+#   ●  origin/develop (트렁크 최신)
+#   ⋮  104개
+#   │  ●  5bb05105d  origin/chore/storybook-packages  ⬇ 1개  2026-07-16
+#   ├──┘
+#   ●  15b943a70  원격 분기점  2026-07-15
+#   ⋮  61개
+#   │  ●  aa0cb083f  chore/storybook-packages  ⬆ 1개  2026-07-13
+#   ├──┘
+#   ●  aca389303  로컬 분기점  2026-07-10
+#
+# 컬럼 고정: 트렁크 3번째 칸, 브랜치 6번째 칸 (├──┘ 가 맞아떨어짐)
+fork_detail_diagram() {
+  local branch="$1" remote_ref="$2" trunk="$3" fl="$4" fr="$5"
+  local t_ref t_fork t_cnt t_arrow t_color t_label
+  local b_ref b_fork b_cnt b_arrow b_color b_label
+  local gap trunk_ahead
+
+  # fl 이 fr 의 조상이면 원격이 나중에 갈라진 것 → 원격을 위로
+  if git merge-base --is-ancestor "$fl" "$fr"; then
+    t_ref="$remote_ref"; t_fork="$fr"; t_arrow="⬇"; t_color="$C_RED"
+    t_label="원격 분기점"
+    b_ref="$branch";     b_fork="$fl"; b_arrow="⬆"; b_color="$C_BLUE"
+    b_label="로컬 분기점"
+  else
+    t_ref="$branch";     t_fork="$fl"; t_arrow="⬆"; t_color="$C_BLUE"
+    t_label="로컬 분기점"
+    b_ref="$remote_ref"; b_fork="$fr"; b_arrow="⬇"; b_color="$C_RED"
+    b_label="원격 분기점"
+  fi
+
+  # 각 브랜치가 "자기 분기점 이후로" 쌓은 커밋 수.
+  # ahead/behind 를 그대로 쓰면 두 분기점 사이의 트렁크 커밋이 섞여 중복 집계된다
+  t_cnt=$(git rev-list --count "$t_fork..$t_ref")
+  b_cnt=$(git rev-list --count "$b_fork..$b_ref")
+
+  gap=$(git rev-list --count "$b_fork..$t_fork")
+  trunk_ahead=$(git rev-list --count "$t_fork..$trunk")
+
+  if [ "$trunk_ahead" -gt 0 ]; then
+    printf "  ${C_DIM}●  %s (트렁크 최신)${C_RESET}\n" "$trunk"
+    printf "  ${C_DIM}⋮  %s개${C_RESET}\n" "$trunk_ahead"
+  else
+    # 위쪽 분기점이 곧 트렁크 최신 — 헤더를 따로 그리지 않고 라벨에 표시
+    t_label="$t_label = $trunk 최신"
+  fi
+
+  # 나중에 갈라진 쪽
+  printf "  ${C_DIM}│${C_RESET}  ${t_color}●${C_RESET}  %s  ${C_BOLD}%s${C_RESET}  ${t_color}%s %s개${C_RESET}  ${C_DIM}%s${C_RESET}\n" \
+    "$(git rev-parse --short "$t_ref")" "$t_ref" "$t_arrow" "$t_cnt" \
+    "$(git log -1 --format=%cd --date=short "$t_ref")"
+  printf "  ${C_DIM}├──┘${C_RESET}\n"
+  printf "  ${C_DIM}●${C_RESET}  %s  ${C_DIM}%s  %s${C_RESET}\n" \
+    "$(git rev-parse --short "$t_fork")" "$t_label" \
+    "$(git log -1 --format=%cd --date=short "$t_fork")"
+
+  printf "  ${C_DIM}⋮  %s개${C_RESET}\n" "$gap"
+
+  # 먼저 갈라진 쪽
+  printf "  ${C_DIM}│${C_RESET}  ${b_color}●${C_RESET}  %s  ${C_BOLD}%s${C_RESET}  ${b_color}%s %s개${C_RESET}  ${C_DIM}%s${C_RESET}\n" \
+    "$(git rev-parse --short "$b_ref")" "$b_ref" "$b_arrow" "$b_cnt" \
+    "$(git log -1 --format=%cd --date=short "$b_ref")"
+  printf "  ${C_DIM}├──┘${C_RESET}\n"
+  printf "  ${C_DIM}●${C_RESET}  %s  ${C_DIM}%s  %s${C_RESET}\n" \
+    "$(git rev-parse --short "$b_fork")" "$b_label" \
+    "$(git log -1 --format=%cd --date=short "$b_fork")"
+}
+
+# ── 분기 양상 다이어그램 ──────────────────────────────────────────────────────
+# git log --graph 모양으로 로컬/원격이 어디서 갈라졌는지 도식화한다.
+# 커밋을 하나씩 그리지 않고 tip 과 공통 조상만 노드로 두어 항상 5줄 이내로 유지.
+# 한쪽만 앞서 있으면 fork 가 없으므로 직선으로 그린다.
+#
+#   ●  branch                 ⬆ 1개      ← 로컬 tip
+#   │
+#   │  ●  origin/branch       ⬇ 62개     ← 원격 tip
+#   ├──┘                                 ← 갈라진 지점
+#   ●  aca38930  공통 조상
+#
+# 컬럼 위치 고정: 로컬 = 3번째 칸, 원격 = 6번째 칸 (├──┘ 가 맞아떨어짐)
+divergence_diagram() {
+  local branch="$1" remote_ref="$2" base
+
+  if [ "$AHEAD" -eq 0 ] && [ "$BEHIND" -eq 0 ]; then
+    # 같은 커밋을 가리키므로 노드는 하나
+    printf "  ${C_GREEN}●${C_RESET}  %s ${C_DIM}=${C_RESET} %s   ${C_GREEN}같은 지점${C_RESET}\n" \
+      "$branch" "$remote_ref"
+    return
+  fi
+
+  if [ "$BEHIND" -eq 0 ]; then
+    # 원격을 그대로 앞서감 — 갈라지지 않은 직선
+    printf "  ${C_BLUE}●${C_RESET}  ${C_BOLD}%s${C_RESET}   ${C_BLUE}⬆ %s개 앞섬${C_RESET}\n" "$branch" "$AHEAD"
+    printf "  ${C_DIM}│${C_RESET}\n"
+    printf "  ${C_DIM}●${C_RESET}  %s\n" "$remote_ref"
+    return
+  fi
+
+  if [ "$AHEAD" -eq 0 ]; then
+    # 원격이 그대로 앞서감 — 갈라지지 않은 직선
+    printf "  ${C_RED}●${C_RESET}  %s   ${C_RED}⬇ %s개 앞섬${C_RESET}\n" "$remote_ref" "$BEHIND"
+    printf "  ${C_DIM}│${C_RESET}\n"
+    printf "  ${C_DIM}●${C_RESET}  ${C_BOLD}%s${C_RESET}   ${C_DIM}(원격에 그대로 포함됨)${C_RESET}\n" "$branch"
+    return
+  fi
+
+  # 양쪽 다 커밋이 있음 — 갈라짐.
+  # 트렁크에서 갈라진 지점이 서로 다르면 그 양상까지 보여준다
+  local trunk="$PREVIEW_BASE" fl="" fr=""
+  if git rev-parse --verify --quiet "$trunk" >/dev/null; then
+    fl=$(git merge-base "$branch" "$trunk" 2>/dev/null)
+    fr=$(git merge-base "$remote_ref" "$trunk" 2>/dev/null)
+  fi
+  if [ -n "$fl" ] && [ -n "$fr" ] && [ "$fl" != "$fr" ]; then
+    fork_detail_diagram "$branch" "$remote_ref" "$trunk" "$fl" "$fr"
+    return
+  fi
+
+  base=$(git merge-base "$branch" "$remote_ref" 2>/dev/null)
+  printf "  ${C_BLUE}●${C_RESET}  ${C_BOLD}%s${C_RESET}   ${C_BLUE}⬆ %s개${C_RESET}\n" "$branch" "$AHEAD"
+  printf "  ${C_DIM}│${C_RESET}\n"
+  printf "  ${C_DIM}│${C_RESET}  ${C_RED}●${C_RESET}  %s   ${C_RED}⬇ %s개${C_RESET}\n" "$remote_ref" "$BEHIND"
+  printf "  ${C_DIM}├──┘${C_RESET}\n"
+  if [ -n "$base" ]; then
+    printf "  ${C_DIM}●${C_RESET}  %s  ${C_DIM}공통 조상 — %s${C_RESET}\n" \
+      "$(git rev-parse --short "$base")" "$(git log -1 --format=%s "$base")"
+  else
+    printf "  ${C_DIM}●${C_RESET}  ${C_DIM}공통 조상 없음${C_RESET}\n"
+  fi
+}
+
+# ── 브랜치가 mainline(develop/main/master)에 머지됐는지 ─────────────────────────
+# 출력: MERGED_INTO     병합(또는 일부 반영)된 ref
+#       MERGED_KIND     ancestor | patch | partial | ""
+#       UNMERGED_COUNT  partial 일 때 아직 반영 안 된 커밋 수
+# 반환: 전부 반영됐으면 0
+#
+# GitHub 의 squash/rebase 머지는 새 커밋을 만들어 SHA 가 바뀌므로 조상 그래프
+# (--is-ancestor)로는 "병합 안 됨"으로 보인다. 그래서 실패 시 patch-id 비교
+# (git cherry)로 한 번 더 확인한다.
+is_merged() {
+  local branch="$1" ref plus total
+  MERGED_INTO=""
+  MERGED_KIND=""
+  UNMERGED_COUNT=0
+
+  for ref in $MAINLINES; do
+    git rev-parse --verify --quiet "$ref" >/dev/null || continue
+    if git merge-base --is-ancestor "$branch" "$ref" 2>/dev/null; then
+      MERGED_INTO="$ref"
+      MERGED_KIND="ancestor"
+      return 0
+    fi
+  done
+
+  for ref in $MAINLINES; do
+    git rev-parse --verify --quiet "$ref" >/dev/null || continue
+    total=$(git rev-list --count "$ref..$branch" 2>/dev/null || true)
+    [ -z "$total" ] && continue
+    [ "$total" -eq 0 ] && continue
+    plus=$(git cherry "$ref" "$branch" 2>/dev/null | grep -c '^+' || true)
+    if [ "$plus" -eq 0 ]; then
+      MERGED_INTO="$ref"
+      MERGED_KIND="patch"
+      return 0
+    fi
+    # 일부만 반영된 상태 — 가장 먼저 걸린 mainline 기준으로 기록만 해둔다
+    if [ -z "$MERGED_INTO" ]; then
+      MERGED_INTO="$ref"
+      MERGED_KIND="partial"
+      UNMERGED_COUNT="$plus"
+    fi
+  done
+  return 1
+}
+
+is_protected() {
+  case " $PROTECTED " in
+    *" $1 "*) return 0 ;;
+  esac
+  return 1
+}
+
+# ── --help / --version ────────────────────────────────────────────────────────
+case "$1" in
+  -v | --version)
+    echo "git-branch-flow $VERSION"
+    exit 0
+    ;;
+  -h | --help)
+    cat <<EOF
+git-branch-flow $VERSION
+로컬 브랜치를 원격과 비교해 push / 동기화 / 정리를 인터랙티브하게 처리합니다.
+
+사용법:
+  git-branch-flow          현재 저장소의 로컬 브랜치 전체를 훑는다
+  git branch-flow          (git 서브커맨드로도 동작)
+
+흐름:
+  1. fetch --all --prune 후 전체 브랜치 상태를 표시
+  2. 작업 후보를 하나씩 순회하며 액션 선택 (fzf, 우측에 상세 preview)
+     · "← 뒤로" 를 고르면 목록에서 원하는 브랜치만 직접 선택 가능
+  3. 실행 계획을 요약해 보여주고, 확인(y) 후에만 실제로 실행
+
+환경 변수:
+  GBF_REMOTE      원격 이름 (기본: origin)
+  GBF_BASE        트렁크 ref (기본: origin/develop → main → master 중 존재하는 것)
+  GBF_MAINLINES   머지 판정 기준 ref 목록 (공백 구분)
+  GBF_PROTECTED   삭제 금지 브랜치 목록 (공백 구분)
+
+요구 환경: bash 3.2+, git, fzf
+EOF
+    exit 0
+    ;;
+esac
+
+# ── fzf preview 서브커맨드 ────────────────────────────────────────────────────
+# fzf가 "$0 __preview <branch>" 형태로 재귀 호출한다.
+if [ "$1" = "__preview" ]; then
+  branch="$2"
+  # 목록 모드의 "선택 완료" 처럼 브랜치가 아닌 항목이 넘어올 수 있다
+  if ! git rev-parse --verify --quiet "refs/heads/$branch" >/dev/null; then
+    printf "${C_DIM}(브랜치가 아닙니다)${C_RESET}\n"
+    exit 0
+  fi
+  upstream=$(git for-each-ref --format='%(upstream:short)' "refs/heads/$branch")
+  track=$(git for-each-ref --format='%(upstream:track)' "refs/heads/$branch")
+  classify "$branch" "$upstream" "$track"
+
+  printf "${C_BOLD}Branch:${C_RESET} %s\n" "$branch"
+  printf "${C_BOLD}Status:${C_RESET} "
+  state_label "$STATE"
+  printf "\n"
+  if is_merged "$branch"; then
+    if [ "$MERGED_KIND" = "patch" ]; then
+      printf "${C_BOLD}Merged:${C_RESET} ${C_GREEN}%s 에 내용 전부 반영됨 (rebase/squash — SHA는 다름)${C_RESET}\n" "$MERGED_INTO"
+      printf "        ${C_DIM}조상 그래프에는 없어 -d 는 거부됨 → -D 로 삭제${C_RESET}\n"
+    else
+      printf "${C_BOLD}Merged:${C_RESET} ${C_GREEN}%s 에 병합됨 → 안전 삭제(-d) 가능${C_RESET}\n" "$MERGED_INTO"
+    fi
+  elif [ "$MERGED_KIND" = "partial" ]; then
+    printf "${C_BOLD}Merged:${C_RESET} ${C_YELLOW}%s 에 일부만 반영 — 미반영 %s개${C_RESET}\n" \
+      "$MERGED_INTO" "$UNMERGED_COUNT"
+    printf "        ${C_DIM}아래 목록의 %s 배지가 미반영 커밋${C_RESET}\n" "+ 고유"
+  else
+    printf "${C_BOLD}Merged:${C_RESET} ${C_YELLOW}병합 안 됨 → 삭제하려면 force(-D) 필요${C_RESET}\n"
+  fi
+  printf "\n"
+
+  if [ -n "$EFF_UPSTREAM" ] && [ "$GONE" -eq 0 ]; then
+    # 원격 브랜치 존재 → 그 원격 브랜치와의 차이를 보여준다
+    printf "${C_BOLD}원격 브랜치:${C_RESET} %s\n" "$EFF_UPSTREAM"
+    if [ "$TRACKED" -eq 0 ]; then
+      printf "${C_MAGENTA}※ upstream 미설정 — 동명 원격 브랜치와 직접 비교한 결과입니다${C_RESET}\n"
+    fi
+    printf "${C_BOLD}━━ 분기 양상 ━━${C_RESET}\n"
+    divergence_diagram "$branch" "$EFF_UPSTREAM"
+    shortstat=$(git diff --shortstat "$EFF_UPSTREAM..$branch" 2>/dev/null)
+    [ -n "$shortstat" ] && printf "  ${C_DIM}파일 변경:%s${C_RESET}\n" "$shortstat"
+
+    if [ "$AHEAD" -gt 0 ]; then
+      printf "\n${C_BLUE}── ⬆ 로컬에만 있는 커밋 (push하면 올라감) ──${C_RESET}\n"
+      list_commits "$EFF_UPSTREAM" "$branch"
+    fi
+    if [ "$BEHIND" -gt 0 ]; then
+      printf "\n${C_RED}── ⬇ 원격에만 있는 커밋 (받으려면 pull 필요) ──${C_RESET}\n"
+      list_commits "$branch" "$EFF_UPSTREAM"
+    fi
+    printf "\n${C_DIM}${C_BADGE_EQ} ≡ 동일 ${C_RESET}${C_DIM} = SHA만 다를 뿐 내용은 반대편에 이미 있음 (rebase/squash)${C_RESET}\n"
+  else
+    # 원격 브랜치 없음(NEW) 또는 삭제됨(GONE) → develop 이후 내 커밋만
+    if [ "$GONE" -eq 1 ]; then
+      printf "${C_BOLD}원격 브랜치:${C_RESET} ${C_RED}삭제됨${C_RESET}\n"
+    else
+      printf "${C_BOLD}원격 브랜치:${C_RESET} ${C_DIM}없음 (한 번도 push 안 됨)${C_RESET}\n"
+    fi
+    if git rev-parse --verify --quiet "$PREVIEW_BASE" >/dev/null; then
+      cnt=$(git rev-list --count "$PREVIEW_BASE..$branch" 2>/dev/null)
+      printf "${C_BOLD}━━ %s 기준 ━━${C_RESET}\n" "$PREVIEW_BASE"
+      printf "  ${C_BLUE}⬆ 로컬 커밋:${C_RESET} %s개\n" "$cnt"
+      if [ "$cnt" -gt 0 ]; then
+        shortstat=$(git diff --shortstat "$PREVIEW_BASE..$branch" 2>/dev/null)
+        [ -n "$shortstat" ] && printf "  ${C_DIM}파일 변경:%s${C_RESET}\n" "$shortstat"
+        printf "\n${C_BLUE}── 로컬 커밋 (%s 이후) ──${C_RESET}\n" "$PREVIEW_BASE"
+        list_commits "$PREVIEW_BASE" "$branch"
+        printf "\n${C_DIM}${C_BADGE_EQ} ≡ 동일 ${C_RESET}${C_DIM} = 내용이 %s 에 이미 있음 (rebase/squash 머지됨)${C_RESET}\n" "$PREVIEW_BASE"
+      else
+        printf "  ${C_DIM}→ %s 에 모두 포함됨 (새 커밋 없음)${C_RESET}\n" "$PREVIEW_BASE"
+      fi
+    fi
+  fi
+  exit 0
+fi
+
+# ── 사전 점검 ─────────────────────────────────────────────────────────────────
+if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  echo "❌ git 저장소가 아닙니다."
+  exit 1
+fi
+if ! command -v fzf >/dev/null 2>&1; then
+  echo "❌ fzf 가 필요합니다.  설치: brew install fzf"
+  exit 1
+fi
+
+CURRENT=$(git branch --show-current)
+
+# ── 1. Fetch (항상) ───────────────────────────────────────────────────────────
+echo "🔄 git fetch --all --prune ..."
+if ! git fetch --all --prune; then
+  printf "${C_YELLOW}⚠️  fetch 실패 (오프라인?). 캐시된 tracking 정보로 계속할까요? (y/N) ${C_RESET}"
+  read -r ans
+  case "$ans" in
+    y | Y) ;;
+    *)
+      echo "중단합니다."
+      exit 1
+      ;;
+  esac
+fi
+echo
+
+# ── 2. 전체 브랜치 리스트업 + 후보 수집 ───────────────────────────────────────
+ALL_LINES=$(git for-each-ref --sort=refname \
+  --format='%(refname:short)|%(upstream:short)|%(upstream:track)' refs/heads/)
+
+# 후보 누적 배열. KIND = PUSH | DELETE
+CAND_BRANCH=()
+CAND_STATE=()
+CAND_KIND=()
+
+printf "${C_BOLD}== 전체 로컬 브랜치 ==${C_RESET}\n"
+while IFS='|' read -r branch upstream track; do
+  [ -z "$branch" ] && continue
+  classify "$branch" "$upstream" "$track"
+
+  # 표시용 마커 (현재 브랜치 *)
+  marker="  "
+  [ "$branch" = "$CURRENT" ] && marker="${C_GREEN}* ${C_RESET}"
+  printf "$marker%-42s " "$branch"
+  state_label "$STATE"
+
+  # 후보/kind 결정
+  kind=""
+  if [ "$branch" = "$CURRENT" ]; then
+    # 현재 브랜치는 삭제 불가 → push/동기화 가능한 경우만
+    case "$STATE" in
+      NEW | AHEAD | DIVERGED | GONE | BEHIND) kind="PUSH" ;;
+      SYNCED) if [ "$TRACKED" -eq 0 ]; then kind="PUSH"; fi ;;
+    esac
+  elif is_protected "$branch"; then
+    # 보호 브랜치는 삭제 금지 → push/동기화 가능한 경우만
+    case "$STATE" in
+      NEW | AHEAD | DIVERGED | BEHIND) kind="PUSH" ;;
+      SYNCED) if [ "$TRACKED" -eq 0 ]; then kind="PUSH"; fi ;;
+    esac
+  elif [ "$STATE" = "GONE" ]; then
+    kind="DELETE" # 원격 삭제됨 → 정리 대상
+    printf "  ${C_DIM}→ 삭제 후보${C_RESET}"
+  elif is_merged "$branch"; then
+    kind="DELETE" # 머지 완료 → 정리 대상
+    if [ "$MERGED_KIND" = "patch" ]; then
+      printf "  ${C_DIM}→ 삭제 후보 (%s 에 rebase/squash 머지)${C_RESET}" "$MERGED_INTO"
+    else
+      printf "  ${C_DIM}→ 삭제 후보 (%s 병합)${C_RESET}" "$MERGED_INTO"
+    fi
+  else
+    case "$STATE" in
+      NEW | AHEAD | DIVERGED | BEHIND) kind="PUSH" ;;
+      SYNCED) if [ "$TRACKED" -eq 0 ]; then kind="PUSH"; fi ;;
+    esac
+  fi
+  printf "\n"
+
+  if [ -n "$kind" ]; then
+    CAND_BRANCH+=("$branch")
+    CAND_STATE+=("$STATE")
+    CAND_KIND+=("$kind")
+  fi
+done <<EOF
+$ALL_LINES
+EOF
+echo
+
+# ── 3. 작업 대상 재나열 ───────────────────────────────────────────────────────
+if [ "${#CAND_BRANCH[@]}" -eq 0 ]; then
+  echo "✨ 작업할 브랜치가 없습니다. 모두 정리되어 있습니다."
+  exit 0
+fi
+
+printf "${C_BOLD}== 작업 대상 후보 (%d개) ==${C_RESET}\n" "${#CAND_BRANCH[@]}"
+i=0
+while [ "$i" -lt "${#CAND_BRANCH[@]}" ]; do
+  branch="${CAND_BRANCH[$i]}"
+  state="${CAND_STATE[$i]}"
+  kind="${CAND_KIND[$i]}"
+  if [ "$kind" = "DELETE" ]; then
+    printf "  %-42s ${C_MAGENTA}[삭제 후보]${C_RESET} %s\n" "$branch" "$state"
+  elif [ "$state" = "BEHIND" ] || [ "$state" = "SYNCED" ]; then
+    printf "  %-42s ${C_CYAN}[동기화 후보]${C_RESET} %s\n" "$branch" "$state"
+  else
+    printf "  %-42s ${C_BLUE}[push 후보]${C_RESET} %s\n" "$branch" "$state"
+  fi
+  i=$((i + 1))
+done
+echo
+
+# ── 4. 브랜치별 인터랙티브 결정 ───────────────────────────────────────────────
+# 기본은 후보를 처음부터 끝까지 훑는 순차 모드.
+# 액션 메뉴에서 "뒤로"를 고르면 목록 모드로 빠져나와 원하는 브랜치만 골라 처리한다.
+SEL_BRANCH=()
+SEL_ACTION=() # PUSH | PUSH_U | FORCE | FF | RESET | SET_UP | DELETE | DELETE_FORCE | SKIP
+SEL_REF=()    # 동기화 기준 원격 ref (EFF_UPSTREAM)
+SEL_U=()      # 1이면 push 시 -u 를 붙여 upstream 을 설정
+
+# 전부 SKIP 으로 초기화 — 이후 인덱스로 직접 덮어쓴다
+i=0
+while [ "$i" -lt "${#CAND_BRANCH[@]}" ]; do
+  SEL_BRANCH[$i]="${CAND_BRANCH[$i]}"
+  SEL_ACTION[$i]="SKIP"
+  SEL_REF[$i]=""
+  SEL_U[$i]=0
+  i=$((i + 1))
+done
+
+# 선택된 액션을 사람이 읽는 문구로 (목록 모드 표시용)
+action_label() {
+  case "$1" in
+    PUSH)         printf "PUSH" ;;
+    PUSH_U)       printf "PUSH -u" ;;
+    FORCE)        printf "FORCE-PUSH" ;;
+    FF)           printf "FAST-FORWARD" ;;
+    RESET)        printf "RESET" ;;
+    SET_UP)       printf "SET-UPSTREAM" ;;
+    DELETE)       printf "DELETE -d" ;;
+    DELETE_FORCE) printf "DELETE -D" ;;
+    *)            printf "-" ;;
+  esac
+}
+
+# ── 브랜치 하나의 액션을 결정 ─────────────────────────────────────────────────
+# $1 = 후보 인덱스, $2 = 모드(SEQ|PICK)
+# 출력: SEL_* 갱신. "뒤로"를 고르면 WENT_BACK=1
+decide_branch() {
+  local i="$1" mode="$2"
+  local branch state kind menu hint header choice action n upstream track
+
+  WENT_BACK=0
+  branch="${CAND_BRANCH[$i]}"
+  state="${CAND_STATE[$i]}"
+  kind="${CAND_KIND[$i]}"
+  n=$((i + 1))
+
+  # 상태 라벨용 AHEAD/BEHIND 재계산
+  upstream=$(git for-each-ref --format='%(upstream:short)' "refs/heads/$branch")
+  track=$(git for-each-ref --format='%(upstream:track)' "refs/heads/$branch")
+  classify "$branch" "$upstream" "$track"
+
+  if [ "$kind" = "DELETE" ]; then
+    if [ "$state" = "GONE" ]; then
+      menu="$DEL_FORCE_LABEL
+$RECREATE_LABEL
+Skip"
+    elif is_merged "$branch"; then
+      if [ "$MERGED_KIND" = "patch" ]; then
+        # 내용은 전부 반영됐지만 SHA 가 달라 -d 는 거부된다
+        menu="$DEL_REBASE_LABEL
+Skip"
+      else
+        menu="$DEL_SAFE_LABEL
+Skip"
+      fi
+    else
+      menu="$DEL_FORCE_LABEL
+Skip"
+    fi
+    hint="삭제 (로컬만)"
+  else
+    case "$state" in
+      NEW)      menu="Push (upstream 설정)
+Skip" ;;
+      GONE)     menu="$RECREATE_LABEL
+Skip" ;;
+      AHEAD)    menu="Push
+$FORCE_LABEL
+Skip" ;;
+      BEHIND)   menu="$FF_LABEL
+Skip" ;;
+      SYNCED)   menu="$SETUP_LABEL
+Skip" ;;
+      DIVERGED) menu="$FORCE_LABEL
+$RESET_LABEL
+Push (거부될 수 있음)
+Skip" ;;
+    esac
+    case "$state" in
+      BEHIND | SYNCED) hint="동기화" ;;
+      *)               hint="push" ;;
+    esac
+  fi
+
+  menu="$menu
+$BACK_LABEL"
+
+  if [ "$mode" = "PICK" ]; then
+    header="$branch  ·  $state  ·  $hint
+액션을 선택하세요 (ESC = 변경 없이 목록으로)"
+  else
+    header="[$n/${#CAND_BRANCH[@]}] $branch  ·  $state  ·  $hint
+액션을 선택하세요 (ESC = Skip)"
+  fi
+
+  choice=$(printf '%s\n' "$menu" | fzf \
+    --ansi \
+    --height=90% \
+    --reverse \
+    --header="$header" \
+    --prompt="action> " \
+    --preview="$0 __preview $branch" \
+    --preview-window=right:60%:wrap \
+    || true)
+
+  # 목록 모드에서 ESC 는 기존 선택을 건드리지 않고 돌아간다
+  if [ "$mode" = "PICK" ] && [ -z "$choice" ]; then
+    WENT_BACK=1
+    return
+  fi
+  if [ "$choice" = "$BACK_LABEL" ]; then
+    WENT_BACK=1
+    return
+  fi
+
+  case "$choice" in
+    "Push (upstream 설정)" | "$RECREATE_LABEL") action="PUSH_U" ;;
+    "Push") action="PUSH" ;;
+    "Push (거부될 수 있음)") action="PUSH" ;;
+    "$FORCE_LABEL") action="FORCE" ;;
+    "$FF_LABEL") action="FF" ;;
+    "$RESET_LABEL") action="RESET" ;;
+    "$SETUP_LABEL") action="SET_UP" ;;
+    "$DEL_SAFE_LABEL") action="DELETE" ;;
+    "$DEL_REBASE_LABEL" | "$DEL_FORCE_LABEL") action="DELETE_FORCE" ;;
+    *) action="SKIP" ;; # Skip 또는 ESC
+  esac
+
+  SEL_ACTION[$i]="$action"
+  SEL_REF[$i]="$EFF_UPSTREAM"
+  SEL_U[$i]=$((1 - TRACKED))
+}
+
+# ── 후보 목록에서 브랜치 직접 고르기 ──────────────────────────────────────────
+# 출력: PICKED = 후보 인덱스, 또는 -1 (완료/ESC)
+# fzf 에 "인덱스<TAB>브랜치<TAB>표시" 로 넘기고 --with-nth 로 인덱스는 감춘다
+pick_branch() {
+  local lines="" j=0 branch state kind tag sel
+
+  while [ "$j" -lt "${#CAND_BRANCH[@]}" ]; do
+    branch="${CAND_BRANCH[$j]}"
+    state="${CAND_STATE[$j]}"
+    kind="${CAND_KIND[$j]}"
+    if [ "$kind" = "DELETE" ]; then
+      tag="[삭제 후보]"
+    elif [ "$state" = "BEHIND" ] || [ "$state" = "SYNCED" ]; then
+      tag="[동기화 후보]"
+    else
+      tag="[push 후보]"
+    fi
+    lines="${lines}${j}	${branch}	${tag} ${state}  →  $(action_label "${SEL_ACTION[$j]}")
+"
+    j=$((j + 1))
+  done
+  lines="${lines}-1	$DONE_LABEL	"
+
+  sel=$(printf '%s\n' "$lines" | fzf \
+    --ansi \
+    --height=90% \
+    --reverse \
+    --delimiter='	' \
+    --with-nth=2.. \
+    --header="작업할 브랜치를 고르세요 (ESC = 선택 종료 → 요약)" \
+    --prompt="branch> " \
+    --preview="$0 __preview {2}" \
+    --preview-window=right:60%:wrap \
+    || true)
+
+  if [ -z "$sel" ]; then
+    PICKED=-1
+  else
+    PICKED="${sel%%	*}"
+  fi
+}
+
+# ── 결정 루프: 순차 모드 ↔ 목록 모드 ─────────────────────────────────────────
+MODE="SEQ"
+i=0
+while :; do
+  if [ "$MODE" = "SEQ" ]; then
+    if [ "$i" -ge "${#CAND_BRANCH[@]}" ]; then
+      break
+    fi
+    decide_branch "$i" "SEQ"
+    if [ "$WENT_BACK" -eq 1 ]; then
+      MODE="PICK"
+    else
+      i=$((i + 1))
+    fi
+  else
+    pick_branch
+    if [ "$PICKED" -lt 0 ]; then
+      break
+    fi
+    decide_branch "$PICKED" "PICK"
+  fi
+done
+
+# ── 5. 요약 + 최종 확인 ───────────────────────────────────────────────────────
+echo
+printf "${C_BOLD}== 실행 계획 ==${C_RESET}\n"
+skip_count=0
+todo_count=0
+i=0
+while [ "$i" -lt "${#SEL_BRANCH[@]}" ]; do
+  branch="${SEL_BRANCH[$i]}"
+  action="${SEL_ACTION[$i]}"
+  case "$action" in
+    PUSH)         printf "  %-42s ${C_BLUE}%s${C_RESET}\n" "$branch" "PUSH"; todo_count=$((todo_count + 1)) ;;
+    PUSH_U)       printf "  %-42s ${C_CYAN}%s${C_RESET}\n" "$branch" "PUSH -u (신규/재생성)"; todo_count=$((todo_count + 1)) ;;
+    FORCE)        printf "  %-42s ${C_YELLOW}%s${C_RESET}\n" "$branch" "FORCE-PUSH (--force-with-lease --force-if-includes)"; todo_count=$((todo_count + 1)) ;;
+    FF)           printf "  %-42s ${C_CYAN}%s${C_RESET}\n" "$branch" "FAST-FORWARD → ${SEL_REF[$i]}"; todo_count=$((todo_count + 1)) ;;
+    RESET)        printf "  %-42s ${C_RED}%s${C_RESET}\n" "$branch" "RESET → ${SEL_REF[$i]} (로컬 커밋 폐기)"; todo_count=$((todo_count + 1)) ;;
+    SET_UP)       printf "  %-42s ${C_CYAN}%s${C_RESET}\n" "$branch" "SET-UPSTREAM → ${SEL_REF[$i]}"; todo_count=$((todo_count + 1)) ;;
+    DELETE)       printf "  %-42s ${C_MAGENTA}%s${C_RESET}\n" "$branch" "DELETE (git branch -d)"; todo_count=$((todo_count + 1)) ;;
+    DELETE_FORCE) printf "  %-42s ${C_RED}%s${C_RESET}\n" "$branch" "DELETE (git branch -D)"; todo_count=$((todo_count + 1)) ;;
+    SKIP)         skip_count=$((skip_count + 1)) ;;
+  esac
+  i=$((i + 1))
+done
+printf "  ${C_DIM}Skip: %d개${C_RESET}\n" "$skip_count"
+echo
+
+if [ "$todo_count" -eq 0 ]; then
+  echo "실행할 작업이 없습니다. 종료합니다."
+  exit 0
+fi
+
+printf "${C_BOLD}정말 실행할까요? (y/N) ${C_RESET}"
+read -r confirm
+case "$confirm" in
+  y | Y) ;;
+  *)
+    echo "취소했습니다. 아무것도 실행하지 않았습니다."
+    exit 0
+    ;;
+esac
+echo
+
+# ── 6. 실행 + 결과 리포트 ─────────────────────────────────────────────────────
+set +e # 개별 작업 실패가 전체를 중단시키지 않도록
+ok_count=0
+fail_count=0
+i=0
+while [ "$i" -lt "${#SEL_BRANCH[@]}" ]; do
+  branch="${SEL_BRANCH[$i]}"
+  action="${SEL_ACTION[$i]}"
+  ref="${SEL_REF[$i]}"
+
+  # upstream 미설정 브랜치는 push 시 -u 로 함께 연결한다
+  uflag=()
+  if [ "${SEL_U[$i]}" -eq 1 ]; then
+    uflag=(-u)
+  fi
+
+  # 체크아웃된 브랜치는 워킹트리를 함께 옮겨야 하므로 merge/reset,
+  # 그 외에는 워킹트리를 건드리지 않는 git branch -f 를 쓴다
+  case "$action" in
+    PUSH)         cmd=(git push "${uflag[@]}" "$REMOTE" "$branch") ;;
+    PUSH_U)       cmd=(git push -u "$REMOTE" "$branch") ;;
+    FORCE)        cmd=(git push "${uflag[@]}" --force-with-lease --force-if-includes "$REMOTE" "$branch") ;;
+    SET_UP)       cmd=(git branch --set-upstream-to="$ref" "$branch") ;;
+    FF)
+      if [ "$branch" = "$CURRENT" ]; then
+        cmd=(git merge --ff-only "$ref")
+      else
+        cmd=(git branch -f "$branch" "$ref")
+      fi
+      ;;
+    RESET)
+      if [ "$branch" = "$CURRENT" ]; then
+        if ! git diff --quiet HEAD; then
+          printf "${C_BOLD}▶ %s${C_RESET}\n  ${C_RED}❌ 건너뜀 — 워킹트리에 커밋되지 않은 변경이 있습니다 (reset --hard 시 유실)${C_RESET}\n\n" "$branch"
+          fail_count=$((fail_count + 1))
+          i=$((i + 1))
+          continue
+        fi
+        cmd=(git reset --hard "$ref")
+      else
+        cmd=(git branch -f "$branch" "$ref")
+      fi
+      ;;
+    DELETE)       cmd=(git branch -d "$branch") ;;
+    DELETE_FORCE) cmd=(git branch -D "$branch") ;;
+    SKIP)         i=$((i + 1)); continue ;;
+  esac
+
+  printf "${C_BOLD}▶ %s${C_RESET}  (%s)\n" "$branch" "${cmd[*]}"
+  if "${cmd[@]}"; then
+    printf "  ${C_GREEN}✅ 성공${C_RESET}\n\n"
+    ok_count=$((ok_count + 1))
+  else
+    printf "  ${C_RED}❌ 실패${C_RESET}\n\n"
+    fail_count=$((fail_count + 1))
+  fi
+  i=$((i + 1))
+done
+
+printf "${C_BOLD}== 결과 ==${C_RESET}  ${C_GREEN}성공 %d${C_RESET} / ${C_RED}실패 %d${C_RESET} / ${C_DIM}skip %d${C_RESET}\n" \
+  "$ok_count" "$fail_count" "$skip_count"
+
+[ "$fail_count" -eq 0 ]

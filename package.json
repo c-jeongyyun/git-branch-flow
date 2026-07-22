@@ -1,0 +1,35 @@
+{
+  "name": "git-branch-flow",
+  "version": "0.1.0",
+  "description": "Interactive git branch push / sync / cleanup with fzf previews and divergence diagrams",
+  "bin": {
+    "git-branch-flow": "bin/git-branch-flow"
+  },
+  "files": [
+    "bin"
+  ],
+  "keywords": [
+    "git",
+    "branch",
+    "cli",
+    "fzf",
+    "push",
+    "rebase",
+    "cleanup",
+    "interactive"
+  ],
+  "os": [
+    "darwin",
+    "linux"
+  ],
+  "license": "MIT",
+  "author": "최정윤",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/CHANGE_ME/git-branch-flow.git"
+  },
+  "bugs": {
+    "url": "https://github.com/CHANGE_ME/git-branch-flow/issues"
+  },
+  "homepage": "https://github.com/CHANGE_ME/git-branch-flow#readme"
+}
